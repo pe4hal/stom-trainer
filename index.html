@@ -93,8 +93,10 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .empty { color: var(--hint); text-align: center; padding: 18px 0 6px; }
 .foot { color: var(--hint); font-size: 12px; text-align: center; margin-top: 22px; }
 .love { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: rgba(255, 92, 141, .13);
-  color: #d63a6f; font-size: 17px; font-weight: 600; text-align: center; }
-@media (prefers-color-scheme: dark) { .love { color: #ff7ea8; background: rgba(255, 92, 141, .16); } }
+  color: #b42659; font-size: 17px; font-weight: 600; text-align: center; }
+/* тёмная тема: в Telegram — по теме Telegram (класс tg-dark), в браузере — по теме системы */
+html.tg-dark .love { color: #ff7ea8; background: rgba(255, 92, 141, .16); }
+@media (prefers-color-scheme: dark) { html:not(.tg-light) .love { color: #ff7ea8; background: rgba(255, 92, 141, .16); } }
 </style>
 </head>
 <body>
@@ -129,11 +131,18 @@ function initTG() {
   cloud = ver('6.9') && tg.CloudStorage ? tg.CloudStorage : null;
   tg.ready();
   tg.expand();
+  applyTGScheme();
+  if (tg.onEvent) tg.onEvent('themeChanged', applyTGScheme);
   if (ver('7.7') && tg.disableVerticalSwipes) tg.disableVerticalSwipes();
   if (ver('6.1')) tg.BackButton.onClick(() => goBack());
   syncTGChrome();
   if (screen === 'home') render();  // подпись про облако
   syncCloud();
+}
+function applyTGScheme() {
+  const dark = tg.colorScheme === 'dark';
+  document.documentElement.classList.toggle('tg-dark', dark);
+  document.documentElement.classList.toggle('tg-light', !dark);
 }
 function syncTGChrome() {
   if (!inTG) return;
