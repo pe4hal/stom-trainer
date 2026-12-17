@@ -76,6 +76,7 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .opt.ok { border-color: var(--ok); background: var(--ok-bg); } .opt.ok .k { background: var(--ok); border-color: var(--ok); color: #fff; }
 .opt.bad { border-color: var(--bad); background: var(--bad-bg); } .opt.bad .k { background: var(--bad); border-color: var(--bad); color: #fff; }
 .opt.dim { opacity: .55; }
+@keyframes fadein { from { opacity: .3; } to { opacity: 1; } }
 .opt:disabled { cursor: default; }
 .verdict { font-weight: 600; margin: 4px 0 2px; }
 .verdict.g { color: var(--ok); } .verdict.r { color: var(--bad); }
@@ -144,109 +145,186 @@ function confirmBox(text, cb) {
 }
 
 // ---------- прогресс ----------
-// st[id]: 1 — последний ответ верный, 2 — последний ответ неверный; r — метка последнего сброса.
-// dirty — вопросы, изменённые на этом устройстве и ещё не подтверждённые облаком,
-// metaDirty — то же для позиций в разделах и настроек. Только для них при расхождении
-// побеждает своё значение; всё остальное берётся из облака.
-const KEY = 'stomTrainer.v1';
-const store = { st: {}, pos: {}, set: { shuffle: true, auto: true, count: 50, exam: true }, r: 0, migrate: false };
-let dirty = new Set(), metaDirty = false;
-const pack = () => ORDER.map(id => store.st[id] || 0).join('');
+// У каждого вопроса хранится итог (1 — верно, 2 — неверно) и время ответа. При синхронизации
+// по каждому вопросу побеждает более поздний ответ, с какого бы устройства он ни пришёл.
+// Поэтому ничего не забывается: если чужая запись в облаке затёрла наш ответ, при следующей
+// синхронизации он вернётся, а устройства всегда сходятся к одному и тому же.
+// r — время последнего сброса: всё, что было до него, считается стёртым.
+// Облако Telegram (не больше 4096 символов на ключ): ключи qI…qX — разделы,
+// по 9 символов на вопрос (итог + время в мс, base36); m — сброс, позиции, настройки.
+const KEY = 'stomTrainer.v2', OLD_KEY = 'stomTrainer.v1';
+const EPOCH = 1765000000000;  // начало отсчёта (декабрь 2025), чтобы числа были короче
+const nowMs = () => Date.now() - EPOCH;
+const store = { st: {}, ts: {}, pos: {}, set: { shuffle: true, auto: true, count: 50, exam: true }, setTs: 0, r: 0 };
+// pos[раздел] = [номер, время]
+const getPos = sec => (store.pos[sec] || [0])[0];
+const secKey = s => 'q' + s.id;
+const W = 9;  // символов на вопрос
+const enc = (st, t) => String(st) + Math.max(0, t).toString(36).padStart(W - 1, '0').slice(-(W - 1));
+const encSection = s => s.ids.map(id => enc(store.st[id] || 0, store.ts[id] || 0)).join('');
+function decSection(s, str) {  // {id: [итог, время]} или null, если строка испорчена
+  if (typeof str !== 'string' || str.length !== s.ids.length * W) return null;
+  const out = {};
+  for (let i = 0; i < s.ids.length; i++) {
+    const st = +str[i * W], t = parseInt(str.slice(i * W + 1, i * W + W), 36);
+    if (!(st >= 0 && st <= 2) || !(t >= 0)) return null;
+    out[s.ids[i]] = [st, t];
+  }
+  return out;
+}
+function encMeta() {
+  const pos = {};
+  SECTIONS.forEach(s => { if (store.pos[s.id]) pos[s.id] = store.pos[s.id]; });
+  return JSON.stringify({ r: store.r, pos, set: store.set, setTs: store.setTs });
+}
+function parseMeta(str) {
+  try {
+    const m = JSON.parse(str);
+    if (m && typeof m === 'object' && !Array.isArray(m)) return m;
+  } catch (e) {}
+  return null;
+}
 function unpack(str) {
   const st = {};
   ORDER.forEach((id, i) => { const c = (str || '')[i]; if (c === '1' || c === '2') st[id] = +c; });
   return st;
 }
 function saveLocal() {
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ st: pack(), pos: store.pos, set: store.set, r: store.r, d: [...dirty], md: metaDirty }));
-  } catch (e) {}
+  const o = { m: encMeta(), s: {} };
+  SECTIONS.forEach(s => { o.s[s.id] = encSection(s); });
+  try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) {}
 }
+
+// --- слияние: по каждому вопросу, позиции и настройкам берётся более позднее ---
+let changedByMerge = false;
+function takeSt(id, st, t) {
+  if (!Q[id] || !(st === 1 || st === 2) || !(t > store.r)) return;
+  const lt = store.ts[id] || 0, ls = store.st[id] || 0;
+  if (t > lt || (t === lt && st > ls)) { store.st[id] = st; store.ts[id] = t; changedByMerge = true; }
+}
+function takePos(sec, p) {
+  if (!Array.isArray(p) || !(p[1] > store.r) || !(p[0] >= 0)) return;
+  const l = store.pos[sec];
+  if (!l || p[1] > l[1] || (p[1] === l[1] && p[0] > l[0])) { store.pos[sec] = [p[0], p[1]]; changedByMerge = true; }
+}
+function takeSet(set, t) {
+  if (set && typeof set === 'object' && t > store.setTs) {
+    for (const k in store.set) if (k in set) store.set[k] = set[k];
+    store.setTs = t;
+    changedByMerge = true;
+  }
+}
+function takeReset(r) {
+  if (!(r > store.r)) return;
+  store.r = r;
+  for (const id in store.ts) if (store.ts[id] <= r) { delete store.st[id]; delete store.ts[id]; }
+  for (const sec in store.pos) if (store.pos[sec][1] <= r) delete store.pos[sec];
+  changedByMerge = true;
+}
+// Данные прошлых версий страницы: времени ответов там нет, считаем их очень старыми (время 2),
+// чтобы они только заполняли пробелы и не перебивали настоящие ответы.
+function takeLegacy(v) {
+  const p = parseMeta(v.p);
+  if (p) {
+    const st = unpack(p.st);
+    for (const id in st) takeSt(id, st[id], 2);
+    for (const sec in (p.pos || {})) takePos(sec, [p.pos[sec], 2]);
+    takeSet(p.set, 2);
+  }
+  if (v.st || v.meta) {
+    const st = unpack(v.st);
+    for (const id in st) takeSt(id, st[id], 2);
+    const m = parseMeta(v.meta) || {};
+    for (const sec in (m.pos || {})) takePos(sec, [m.pos[sec], 2]);
+    takeSet(m.set, 2);
+  }
+}
+function mergeRemote(v) {
+  changedByMerge = false;
+  const m = parseMeta(v.m);
+  if (m) takeReset(m.r);
+  SECTIONS.forEach(s => {
+    const d = decSection(s, v[secKey(s)]);
+    if (d) for (const id in d) takeSt(id, d[id][0], d[id][1]);
+  });
+  if (m) {
+    for (const sec in (m.pos || {})) takePos(sec, m.pos[sec]);
+    takeSet(m.set, m.setTs);
+  }
+  takeLegacy(v);
+  return changedByMerge;
+}
+
+// --- загрузка с устройства ---
 try {
-  const o = JSON.parse(localStorage.getItem(KEY) || 'null');
-  if (o) {
-    store.st = unpack(o.st);
-    store.pos = o.pos || {};
-    Object.assign(store.set, o.set || {});
-    store.r = o.r || 0;
-    if (Array.isArray(o.d)) { dirty = new Set(o.d.filter(id => Q[id])); metaDirty = !!o.md; }
-    else store.migrate = true;  // сохранено прошлой версией страницы, отметок нет
+  const raw = localStorage.getItem(KEY);
+  if (raw) {
+    const o = JSON.parse(raw);
+    const m = parseMeta(o.m);
+    if (m) takeReset(m.r);
+    SECTIONS.forEach(s => {
+      const d = decSection(s, o.s && o.s[s.id]);
+      if (d) for (const id in d) takeSt(id, d[id][0], d[id][1]);
+    });
+    if (m) { for (const sec in (m.pos || {})) takePos(sec, m.pos[sec]); takeSet(m.set, m.setTs); }
+  } else {
+    const old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null');
+    if (old) {
+      // прошлые версии: «грязные» (не отправленные в облако) ответы — свежие, остальные — старые
+      const now = nowMs(), dirty = new Set(Array.isArray(old.d) ? old.d : []);
+      const st = unpack(old.st);
+      for (const id in st) takeSt(id, st[id], dirty.has(id) ? now : 1);
+      for (const sec in (old.pos || {})) takePos(sec, [old.pos[sec], old.md ? now : 1]);
+      takeSet(old.set, old.md ? now : 1);
+      saveLocal();
+    }
   }
 } catch (e) { /* приватный режим и т.п. */ }
 
-function setSt(id, v) { store.st[id] = v; dirty.add(id); }
-function setPos(sec, v) { store.pos[sec] = v; metaDirty = true; }
-function setOpt(k, v) { store.set[k] = v; metaDirty = true; }
-// метка сброса всегда больше уже виденных — расхождение часов устройств не мешает
-const tick = () => Math.max(Date.now(), store.r + 1);
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// --- изменения на этом устройстве ---
+const stamp = prev => Math.max(nowMs(), (prev || 0) + 1, store.r + 1);
+function setSt(id, v) { store.ts[id] = stamp(store.ts[id]); store.st[id] = v; }
+function setPos(sec, v) { store.pos[sec] = [v, stamp(store.pos[sec] && store.pos[sec][1])]; }
+function setOpt(k, v) { store.set[k] = v; store.setTs = stamp(store.setTs); }
+function resetAll() {
+  let maxT = Math.max(store.r, store.setTs);
+  for (const id in store.ts) maxT = Math.max(maxT, store.ts[id]);
+  for (const sec in store.pos) maxT = Math.max(maxT, store.pos[sec][1]);
+  store.r = Math.max(nowMs(), maxT + 1);
+  store.st = {}; store.ts = {}; store.pos = {};
+  saveLocal();
+  if (cloud) syncCloud();  // сброс отправляем сразу, без паузы
+}
 
-// Облако Telegram: один ключ 'p' = {st, pos, set, r}. Прошлая версия писала 'st' и 'meta'.
-let legacySeen = false;
-function readRemote(v) {
-  if (v.p) {
-    try { const o = JSON.parse(v.p); return { st: o.st, pos: o.pos || {}, set: o.set || {}, r: o.r || 0 }; } catch (e) {}
-  }
-  if (v.st || v.meta) {
-    let m = {};
-    try { m = JSON.parse(v.meta || '{}') || {}; } catch (e) {}
-    legacySeen = true;
-    return { st: v.st, pos: m.pos || {}, set: m.set || {}, r: m.r || 0, legacy: true };
-  }
-  return null;
+// --- облако ---
+const KEYS = SECTIONS.map(secKey).concat(['m', 'p', 'st', 'meta']);
+const lastRemote = {};      // что, по нашим сведениям, сейчас лежит в облаке
+let lastReadOk = false;     // было ли успешное чтение после последней ошибки
+let syncing = false, syncAgain = false, syncTimer = null, confirmTimer = null, retryTimer = null;
+function localStrings() {
+  const out = { m: encMeta() };
+  SECTIONS.forEach(s => { out[secKey(s)] = encSection(s); });
+  return out;
 }
-const pushedVal = new Map();   // какое значение вопроса мы уже отправляли
-const conflicts = new Map();   // сколько раз облако вернуло другое после нашей отправки
-function mergeRemote(R) {
-  let changed = false;
-  if (R && R.r > store.r) {
-    // на другом устройстве сбросили прогресс: из нашего остаются только ещё не отправленные ответы
-    for (const id in store.st) if (!dirty.has(id)) { delete store.st[id]; changed = true; }
-    if (!metaDirty) store.pos = {};
-    store.r = R.r;
-  }
-  if (!R || R.r < store.r) {
-    // облако пустое или не знает о нашем сбросе: отправляем всё своё
-    for (const id in store.st) dirty.add(id);
-    metaDirty = true;
-    return { changed, push: true };
-  }
-  const valid = typeof R.st === 'string' && R.st.length === TOTAL;
-  const remote = valid ? unpack(R.st) : {};
-  const keepOwn = !valid || R.legacy || store.migrate;  // не потерять то, чего в облаке нет
-  store.migrate = false;
-  for (const id of ORDER) {
-    const l = store.st[id] || 0, r = remote[id] || 0;
-    if (keepOwn && l && !r) dirty.add(id);
-    if (dirty.has(id)) {
-      if (l === r) { dirty.delete(id); pushedVal.delete(id); conflicts.delete(id); continue; }  // облако подтвердило
-      if (r && pushedVal.get(id) === l) {
-        // мы это уже отправляли, а в облаке другое: после нас вопрос решили на другом устройстве.
-        // Пару раз переотправляем (вдруг нашу запись случайно перетёрли), потом уступаем.
-        const c = (conflicts.get(id) || 0) + 1;
-        if (c < 3) { conflicts.set(id, c); continue; }
-        dirty.delete(id); pushedVal.delete(id); conflicts.delete(id);
-      } else continue;
-    }
-    if (l !== r) { if (r) store.st[id] = r; else delete store.st[id]; changed = true; }
-  }
-  if (metaDirty) {
-    if (same(store.pos, R.pos) && same(store.set, Object.assign({}, store.set, R.set))) metaDirty = false;
-  } else if (!same(store.pos, R.pos) || !same(store.set, Object.assign({}, store.set, R.set))) {
-    store.pos = Object.assign({}, R.pos);
-    Object.assign(store.set, R.set);
-    changed = true;
-  }
-  return { changed, push: dirty.size > 0 || metaDirty || !!R.legacy || !valid };
+function scheduleRetry() {
+  if (!retryTimer) retryTimer = setTimeout(() => { retryTimer = null; syncCloud(); }, 15000);
 }
-let syncing = false, syncAgain = false, syncTimer = null, confirmTimer = null;
-function pushCloud() {
-  dirty.forEach(id => pushedVal.set(id, store.st[id] || 0));
-  cloud.setItem('p', JSON.stringify({ st: pack(), pos: store.pos, set: store.set, r: store.r }), err => {
-    if (err) return;
-    if (legacySeen && cloud.removeItems) { cloud.removeItems(['st', 'meta']); legacySeen = false; }
-    clearTimeout(confirmTimer);
-    confirmTimer = setTimeout(syncCloud, 3000);  // перечитать: если запись на месте, снимем отметки
+function writeCloud(writes, removeLegacy) {
+  const keys = Object.keys(writes);
+  if (!keys.length) { if (removeLegacy.length && cloud.removeItems) cloud.removeItems(removeLegacy); return; }
+  let left = keys.length, ok = true;
+  keys.forEach(k => {
+    try {
+      cloud.setItem(k, writes[k], err => {
+        if (err) ok = false; else lastRemote[k] = writes[k];
+        if (--left) return;
+        if (!ok) { scheduleRetry(); return; }
+        // старые ключи удаляем только когда новые точно записаны
+        if (removeLegacy.length && cloud.removeItems) cloud.removeItems(removeLegacy);
+        clearTimeout(confirmTimer);
+        confirmTimer = setTimeout(syncCloud, 3000);  // перечитать: вдруг нашу запись перетёрли
+      });
+    } catch (e) { ok = false; if (!--left) scheduleRetry(); }
   });
 }
 function syncCloud() {
@@ -255,26 +333,44 @@ function syncCloud() {
   syncTimer = null;
   if (syncing) { syncAgain = true; return; }
   syncing = true;
-  cloud.getItems(['p', 'st', 'meta'], (err, v) => {
+  let done = false;
+  const finish = (err, v) => {
+    if (done) return;  // поздний ответ после таймаута не нужен
+    done = true;
+    clearTimeout(guard);
     syncing = false;
-    if (!err && v) {
-      const res = mergeRemote(readRemote(v));
+    if (err || !v) { lastReadOk = false; scheduleRetry(); }
+    else {
+      lastReadOk = true;
+      KEYS.forEach(k => { lastRemote[k] = v[k] || ''; });
+      const changed = mergeRemote(v);
       saveLocal();
-      if (res.changed && screen === 'home') render();
-      if (res.push) pushCloud();
+      if (changed && screen === 'home') render();
+      const mine = localStrings(), writes = {};
+      for (const k in mine) if (mine[k] !== (v[k] || '')) writes[k] = mine[k];
+      writeCloud(writes, ['p', 'st', 'meta'].filter(k => v[k]));
     }
     if (syncAgain) { syncAgain = false; syncCloud(); }
-  });
+  };
+  const guard = setTimeout(() => finish(new Error('timeout')), 8000);
+  try { cloud.getItems(KEYS, (err, v) => finish(err, v)); } catch (e) { finish(e); }
 }
 function save() {
   saveLocal();
-  if (cloud) { clearTimeout(syncTimer); syncTimer = setTimeout(syncCloud, 1500); }
+  if (cloud) { clearTimeout(syncTimer); syncTimer = setTimeout(syncCloud, 1000); }
 }
 document.addEventListener('visibilitychange', () => {
   if (!cloud) return;
-  // сворачивают или закрывают: отправить сразу, без чтения — на чтение времени может не хватить
-  if (document.hidden) { if (dirty.size || metaDirty) { clearTimeout(syncTimer); syncTimer = null; pushCloud(); } }
-  else syncCloud();  // вернулись — подтянуть с других устройств
+  if (document.hidden) {
+    // сворачивают или закрывают: на чтение времени может не хватить — пишем сразу то, что изменилось.
+    // Только если облако уже читали успешно: иначе наши данные могут быть сильно устаревшими.
+    if (!lastReadOk) return;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    const mine = localStrings(), writes = {};
+    for (const k in mine) if (mine[k] !== lastRemote[k]) writes[k] = mine[k];
+    writeCloud(writes, []);
+  } else syncCloud();  // вернулись — подтянуть с других устройств
 });
 window.addEventListener('focus', () => syncCloud());
 
@@ -369,7 +465,7 @@ function renderHome() {
   SECTIONS.forEach((s, i) => {
     const sOk = s.ids.filter(id => store.st[id] === 1).length;
     const sBad = s.ids.filter(id => store.st[id] === 2).length;
-    const pos = store.pos[s.id] || 0;
+    const pos = getPos(s.id);
     const left = s.ids.length - sOk;
     h += `<div class="sec-item">
       <button class="sec-head" data-sec="${i}">
@@ -414,7 +510,7 @@ app.addEventListener('click', e => {
       }
       case 'mist': startSession({ title: 'Работа над ошибками', ids: shuffle(mistakes()), mode: 'practice' }); break;
       case 'seq': {
-        let pos = store.pos[s.id] || 0;
+        let pos = getPos(s.id);
         if (pos >= s.ids.length) pos = 0;
         startSession({ title: s.id + '. ' + s.title, ids: s.ids, mode: 'practice', seq: s.id, start: pos, mixed: false });
         break;
@@ -424,10 +520,7 @@ app.addEventListener('click', e => {
       case 'uns': startSession({ title: s.id + '. ' + s.title + ' · нерешённые', ids: shuffle(unsolved(s.ids)), mode: 'practice', mixed: false }); break;
       case 'reset':
         confirmBox('Сбросить весь прогресс: освоенные вопросы, ошибки и позиции в разделах?', () => {
-          store.st = {}; store.pos = {}; store.r = tick();
-          dirty.clear(); metaDirty = false; pushedVal.clear(); conflicts.clear();
-          saveLocal();
-          if (cloud) { clearTimeout(syncTimer); syncTimer = null; pushCloud(); }
+          resetAll();
           render();
         });
         break;
@@ -469,6 +562,7 @@ function orderFor(id) {
 function go(i, ms = 400) {
   clearTimeout(autoTimer);
   lock(ms);
+  S.fade = ms;
   S.i = i;
   render();
   window.scrollTo(0, 0);
@@ -498,7 +592,7 @@ function renderQuiz() {
     let cls = 'opt';
     if (reveal) cls += num === q.a ? ' ok' : num === chosen ? ' bad' : ' dim';
     else if (exam && chosen === num) cls += ' sel';
-    h += `<button class="${cls}" data-o="${num}" ${reveal ? 'disabled' : ''}><span class="k">${k + 1}</span><span>${esc(q.o[oi])}</span></button>`;
+    h += `<button class="${cls}" data-o="${num}" ${reveal ? 'disabled' : ''}${S.fade ? ` style="animation:fadein ${S.fade}ms ease-out"` : ''}><span class="k">${k + 1}</span><span>${esc(q.o[oi])}</span></button>`;
   });
   if (reveal) {
     const good = chosen === q.a;
@@ -516,6 +610,7 @@ function renderQuiz() {
       h += `<div class="dots">${S.ids.map((x, j) => `<button class="${S.ans[x] != null ? 'a' : ''} ${j === S.i ? 'cur' : ''}" data-act="jump" data-j="${j}">${j + 1}</button>`).join('')}</div>`;
     }
   }
+  S.fade = 0;
   app.innerHTML = h;
 }
 function choose(num) {
