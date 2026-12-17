@@ -67,7 +67,8 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .top .cnt { margin-left: auto; color: var(--hint); font-size: 14px; white-space: nowrap; }
 .score { font-size: 14px; white-space: nowrap; }
 .score .g { color: var(--ok); } .score .r { color: var(--bad); }
-.qmeta { color: var(--hint); font-size: 13px; margin: 14px 0 6px; }
+.qmeta { color: var(--hint); font-size: 13px; margin: 14px 0 6px; align-items: baseline; }
+.skip { color: var(--btn); font-size: 14px; padding: 4px 0 4px 10px; white-space: nowrap; }
 .qtext { font-size: 18px; font-weight: 600; line-height: 1.38; margin-bottom: 14px; }
 .opt { display: flex; gap: 12px; align-items: flex-start; width: 100%; text-align: left; padding: 13px 14px; margin-bottom: 9px; border-radius: 12px; background: var(--card); border: 2px solid transparent; font-size: 16px; line-height: 1.35; }
 .opt .k { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 700; border: 1.5px solid var(--line); color: var(--hint); }
@@ -143,19 +144,23 @@ function confirmBox(text, cb) {
 }
 
 // ---------- прогресс ----------
-// st[id]: 1 — последний ответ верный, 2 — последний ответ неверный
-// t — время последнего изменения, r — время последнего сброса прогресса
+// st[id]: 1 — последний ответ верный, 2 — последний ответ неверный; r — метка последнего сброса.
+// dirty — вопросы, изменённые на этом устройстве и ещё не подтверждённые облаком,
+// metaDirty — то же для позиций в разделах и настроек. Только для них при расхождении
+// побеждает своё значение; всё остальное берётся из облака.
 const KEY = 'stomTrainer.v1';
-const store = { st: {}, pos: {}, set: { shuffle: true, auto: true, count: 50, exam: true }, t: 0, r: 0 };
+const store = { st: {}, pos: {}, set: { shuffle: true, auto: true, count: 50, exam: true }, r: 0, migrate: false };
+let dirty = new Set(), metaDirty = false;
 const pack = () => ORDER.map(id => store.st[id] || 0).join('');
 function unpack(str) {
   const st = {};
   ORDER.forEach((id, i) => { const c = (str || '')[i]; if (c === '1' || c === '2') st[id] = +c; });
   return st;
 }
-const metaJSON = () => JSON.stringify({ pos: store.pos, set: store.set, t: store.t, r: store.r });
 function saveLocal() {
-  try { localStorage.setItem(KEY, JSON.stringify({ st: pack(), pos: store.pos, set: store.set, t: store.t, r: store.r })); } catch (e) {}
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ st: pack(), pos: store.pos, set: store.set, r: store.r, d: [...dirty], md: metaDirty }));
+  } catch (e) {}
 }
 try {
   const o = JSON.parse(localStorage.getItem(KEY) || 'null');
@@ -163,42 +168,86 @@ try {
     store.st = unpack(o.st);
     store.pos = o.pos || {};
     Object.assign(store.set, o.set || {});
-    store.t = o.t || 0;
     store.r = o.r || 0;
+    if (Array.isArray(o.d)) { dirty = new Set(o.d.filter(id => Q[id])); metaDirty = !!o.md; }
+    else store.migrate = true;  // сохранено прошлой версией страницы, отметок нет
   }
 } catch (e) { /* приватный режим и т.п. */ }
 
-// Слияние с облаком Telegram: ответы с разных устройств складываются, а не затирают друг друга.
-// Если вопрос решали на обоих и итог разный, берётся итог с того устройства, где занимались позже.
-function mergeRemote(v) {
-  let m = {};
-  try { m = JSON.parse(v.meta || '{}') || {}; } catch (e) {}
-  const mt = m.t || 0, mr = m.r || 0;
+function setSt(id, v) { store.st[id] = v; dirty.add(id); }
+function setPos(sec, v) { store.pos[sec] = v; metaDirty = true; }
+function setOpt(k, v) { store.set[k] = v; metaDirty = true; }
+// метка сброса всегда больше уже виденных — расхождение часов устройств не мешает
+const tick = () => Math.max(Date.now(), store.r + 1);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Облако Telegram: один ключ 'p' = {st, pos, set, r}. Прошлая версия писала 'st' и 'meta'.
+let legacySeen = false;
+function readRemote(v) {
+  if (v.p) {
+    try { const o = JSON.parse(v.p); return { st: o.st, pos: o.pos || {}, set: o.set || {}, r: o.r || 0 }; } catch (e) {}
+  }
+  if (v.st || v.meta) {
+    let m = {};
+    try { m = JSON.parse(v.meta || '{}') || {}; } catch (e) {}
+    legacySeen = true;
+    return { st: v.st, pos: m.pos || {}, set: m.set || {}, r: m.r || 0, legacy: true };
+  }
+  return null;
+}
+const pushedVal = new Map();   // какое значение вопроса мы уже отправляли
+const conflicts = new Map();   // сколько раз облако вернуло другое после нашей отправки
+function mergeRemote(R) {
   let changed = false;
-  if (mr > store.r) {             // на другом устройстве сбросили прогресс
-    if (store.t < mr) { store.st = {}; store.pos = {}; changed = true; }
-    store.r = mr;
+  if (R && R.r > store.r) {
+    // на другом устройстве сбросили прогресс: из нашего остаются только ещё не отправленные ответы
+    for (const id in store.st) if (!dirty.has(id)) { delete store.st[id]; changed = true; }
+    if (!metaDirty) store.pos = {};
+    store.r = R.r;
   }
-  const remoteNewer = mt > store.t;
-  if (store.r <= mt) {            // облачные данные не старше нашего сброса
-    const remote = unpack(v.st);
-    for (const id in remote) {
-      const l = store.st[id];
-      if (!l || (l !== remote[id] && remoteNewer)) { store.st[id] = remote[id]; changed = true; }
+  if (!R || R.r < store.r) {
+    // облако пустое или не знает о нашем сбросе: отправляем всё своё
+    for (const id in store.st) dirty.add(id);
+    metaDirty = true;
+    return { changed, push: true };
+  }
+  const valid = typeof R.st === 'string' && R.st.length === TOTAL;
+  const remote = valid ? unpack(R.st) : {};
+  const keepOwn = !valid || R.legacy || store.migrate;  // не потерять то, чего в облаке нет
+  store.migrate = false;
+  for (const id of ORDER) {
+    const l = store.st[id] || 0, r = remote[id] || 0;
+    if (keepOwn && l && !r) dirty.add(id);
+    if (dirty.has(id)) {
+      if (l === r) { dirty.delete(id); pushedVal.delete(id); conflicts.delete(id); continue; }  // облако подтвердило
+      if (r && pushedVal.get(id) === l) {
+        // мы это уже отправляли, а в облаке другое: после нас вопрос решили на другом устройстве.
+        // Пару раз переотправляем (вдруг нашу запись случайно перетёрли), потом уступаем.
+        const c = (conflicts.get(id) || 0) + 1;
+        if (c < 3) { conflicts.set(id, c); continue; }
+        dirty.delete(id); pushedVal.delete(id); conflicts.delete(id);
+      } else continue;
     }
+    if (l !== r) { if (r) store.st[id] = r; else delete store.st[id]; changed = true; }
   }
-  if (remoteNewer) {
-    store.pos = Object.assign({}, store.pos, m.pos || {});
-    Object.assign(store.set, m.set || {});
-    store.t = mt;
+  if (metaDirty) {
+    if (same(store.pos, R.pos) && same(store.set, Object.assign({}, store.set, R.set))) metaDirty = false;
+  } else if (!same(store.pos, R.pos) || !same(store.set, Object.assign({}, store.set, R.set))) {
+    store.pos = Object.assign({}, R.pos);
+    Object.assign(store.set, R.set);
     changed = true;
   }
-  return { changed, push: pack() !== (v.st || '') || store.t > mt || store.r > mr };
+  return { changed, push: dirty.size > 0 || metaDirty || !!R.legacy || !valid };
 }
-let syncing = false, syncAgain = false, syncTimer = null;
+let syncing = false, syncAgain = false, syncTimer = null, confirmTimer = null;
 function pushCloud() {
-  cloud.setItem('st', pack());
-  cloud.setItem('meta', metaJSON());
+  dirty.forEach(id => pushedVal.set(id, store.st[id] || 0));
+  cloud.setItem('p', JSON.stringify({ st: pack(), pos: store.pos, set: store.set, r: store.r }), err => {
+    if (err) return;
+    if (legacySeen && cloud.removeItems) { cloud.removeItems(['st', 'meta']); legacySeen = false; }
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(syncCloud, 3000);  // перечитать: если запись на месте, снимем отметки
+  });
 }
 function syncCloud() {
   if (!cloud) return;
@@ -206,29 +255,28 @@ function syncCloud() {
   syncTimer = null;
   if (syncing) { syncAgain = true; return; }
   syncing = true;
-  cloud.getItems(['st', 'meta'], (err, v) => {
+  cloud.getItems(['p', 'st', 'meta'], (err, v) => {
     syncing = false;
     if (!err && v) {
-      const res = mergeRemote(v);
-      if (res.changed) { saveLocal(); if (screen === 'home') render(); }
+      const res = mergeRemote(readRemote(v));
+      saveLocal();
+      if (res.changed && screen === 'home') render();
       if (res.push) pushCloud();
     }
     if (syncAgain) { syncAgain = false; syncCloud(); }
   });
 }
-// Логические часы: метка всегда больше любой уже виденной (в том числе с другого устройства),
-// поэтому расхождение часов между телефоном и компьютером не ломает порядок изменений.
-const tick = () => Math.max(Date.now(), store.t + 1, store.r + 1);
 function save() {
-  store.t = tick();
   saveLocal();
   if (cloud) { clearTimeout(syncTimer); syncTimer = setTimeout(syncCloud, 1500); }
 }
 document.addEventListener('visibilitychange', () => {
   if (!cloud) return;
-  if (document.hidden) { if (syncTimer) syncCloud(); }  // сворачивают — отправить несохранённое
-  else syncCloud();                                     // вернулись — подтянуть с других устройств
+  // сворачивают или закрывают: отправить сразу, без чтения — на чтение времени может не хватить
+  if (document.hidden) { if (dirty.size || metaDirty) { clearTimeout(syncTimer); syncTimer = null; pushCloud(); } }
+  else syncCloud();  // вернулись — подтянуть с других устройств
 });
+window.addEventListener('focus', () => syncCloud());
 
 // ---------- утилиты ----------
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -270,6 +318,7 @@ function show(name) {
   syncTGChrome();
   render();
   window.scrollTo(0, 0);
+  if (name === 'home' && started) syncCloud();
 }
 function render() {
   if (screen === 'home') renderHome();
@@ -277,6 +326,7 @@ function render() {
   else if (screen === 'result') renderResult();
 }
 function goBack() {
+  if (locked()) return;
   if (screen === 'quiz') stopSession();
   else show('home');
 }
@@ -351,8 +401,8 @@ app.addEventListener('click', e => {
   if (!t || t.disabled || locked()) return;
   const d = t.dataset;
   if (screen === 'home') {
-    if (d.count !== undefined) { store.set.count = +d.count; save(); render(); return; }
-    if (d.set) { store.set[d.set] = !store.set[d.set]; save(); render(); return; }
+    if (d.count !== undefined) { setOpt('count', +d.count); save(); render(); return; }
+    if (d.set) { setOpt(d.set, !store.set[d.set]); save(); render(); return; }
     if (d.sec !== undefined) { openSec = openSec === +d.sec ? null : +d.sec; render(); return; }
     const s = d.i !== undefined ? SECTIONS[+d.i] : null;
     switch (d.act) {
@@ -375,7 +425,8 @@ app.addEventListener('click', e => {
       case 'reset':
         confirmBox('Сбросить весь прогресс: освоенные вопросы, ошибки и позиции в разделах?', () => {
           store.st = {}; store.pos = {}; store.r = tick();
-          save();
+          dirty.clear(); metaDirty = false; pushedVal.clear(); conflicts.clear();
+          saveLocal();
           if (cloud) { clearTimeout(syncTimer); syncTimer = null; pushCloud(); }
           render();
         });
@@ -415,9 +466,9 @@ function orderFor(id) {
   }
   return S.orders[id];
 }
-function go(i) {
+function go(i, ms = 400) {
   clearTimeout(autoTimer);
-  lock();
+  lock(ms);
   S.i = i;
   render();
   window.scrollTo(0, 0);
@@ -440,7 +491,7 @@ function renderQuiz() {
       <span class="cnt">${S.i + 1} / ${S.ids.length}</span>
     </div>
     <div class="bar"><i class="b" style="width:${(S.i + (reveal ? 1 : 0)) / S.ids.length * 100}%"></i></div>
-    <div class="qmeta">${esc(S.title)}${S.mixed ? ' · раздел ' + sec.id : ''} · вопрос ${q.n}</div>
+    <div class="qmeta row"><span class="grow">${esc(S.title)}${S.mixed ? ' · раздел ' + sec.id : ''} · вопрос ${q.n}</span>${!exam && !reveal ? '<button class="skip" data-act="next">Пропустить ›</button>' : ''}</div>
     <div class="qtext">${esc(q.q)}</div>`;
   order.forEach((oi, k) => {
     const num = oi + 1;
@@ -464,8 +515,6 @@ function renderQuiz() {
     if (S.ids.length <= 120) {
       h += `<div class="dots">${S.ids.map((x, j) => `<button class="${S.ans[x] != null ? 'a' : ''} ${j === S.i ? 'cur' : ''}" data-act="jump" data-j="${j}">${j + 1}</button>`).join('')}</div>`;
     }
-  } else {
-    h += `<div class="btns"><button class="btn sec" data-act="next">Пропустить</button></div>`;
   }
   app.innerHTML = h;
 }
@@ -476,27 +525,27 @@ function choose(num) {
     S.ans[id] = num;
     render();
     clearTimeout(autoTimer);
-    if (S.i < S.ids.length - 1) autoTimer = setTimeout(() => go(S.i + 1), 300);
+    if (S.i < S.ids.length - 1) autoTimer = setTimeout(() => go(S.i + 1, 200), 300);
     return;
   }
   if (S.ans[id] != null) return;
   S.ans[id] = num;
   const good = num === q.a;
   if (good) S.right++; else S.wrong++;
-  store.st[id] = good ? 1 : 2;
-  if (S.seq) store.pos[S.seq] = S.i + 1;
+  setSt(id, good ? 1 : 2);
+  if (S.seq) setPos(S.seq, S.i + 1);
   save();
   haptic(good ? 'success' : 'error');
   render();
-  if (good && store.set.auto) autoTimer = setTimeout(next, 700);
+  if (good && store.set.auto) autoTimer = setTimeout(() => next(true), 700);
 }
-function next() {
+function next(auto = false) {
   clearTimeout(autoTimer);
   if (S.mode === 'exam') { if (S.i < S.ids.length - 1) go(S.i + 1); return; }
   const id = S.ids[S.i];
-  if (S.seq && S.ans[id] == null) { store.pos[S.seq] = S.i + 1; save(); }
+  if (S.seq && S.ans[id] == null) { setPos(S.seq, S.i + 1); save(); }
   if (S.i >= S.ids.length - 1) { finish(); return; }
-  go(S.i + 1);
+  go(S.i + 1, auto ? 700 : 400);
 }
 function askFinish() {
   const left = S.ids.length - Object.keys(S.ans).length;
@@ -518,7 +567,7 @@ function finish() {
       const c = S.ans[id];
       if (c == null) return;
       const good = c === Q[id].a;
-      store.st[id] = good ? 1 : 2;
+      setSt(id, good ? 1 : 2);
       if (good) S.right++; else S.wrong++;
     });
     save();
@@ -536,8 +585,8 @@ function grade(p) {
   return 'неудовлетворительно';
 }
 function renderResult() {
-  const exact = S.total ? S.right / S.total * 100 : 0;
-  const p = Math.floor(exact);
+  const exact = S.total ? S.right * 100 / S.total : 0;
+  const p = S.total ? Math.floor(S.right * 100 / S.total) : 0;
   const color = exact >= 71 ? 'var(--ok)' : 'var(--bad)';
   let h = `<div class="card" style="text-align:center">
       <div class="sub">${esc(S.title)}</div>
