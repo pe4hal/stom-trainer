@@ -92,6 +92,9 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .dots button.cur { outline: 2px solid var(--btn); outline-offset: 1px; }
 .empty { color: var(--hint); text-align: center; padding: 18px 0 6px; }
 .foot { color: var(--hint); font-size: 12px; text-align: center; margin-top: 22px; }
+.love { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: rgba(255, 92, 141, .13);
+  color: #d63a6f; font-size: 17px; font-weight: 600; text-align: center; }
+@media (prefers-color-scheme: dark) { .love { color: #ff7ea8; background: rgba(255, 92, 141, .16); } }
 </style>
 </head>
 <body>
@@ -344,6 +347,9 @@ function syncCloud() {
   clearTimeout(syncTimer);
   syncTimer = null;
   if (readsBusy(STUCK_MS)) { syncAgain = true; return; }  // недавнее чтение ещё в пути — дождёмся его
+  syncAgain = false;  // это чтение и есть отложенная синхронизация
+  // если это чтение зависнет, через 5 с отложенный запрос не ждёт его, а запускает новое
+  setTimeout(() => { if (syncAgain) syncCloud(); }, STUCK_MS + 50);
   const id = ++readSeq;
   reads.set(id, performance.now());
   const dead = setTimeout(() => { if (reads.delete(id)) { lastReadOk = false; scheduleRetry(); } }, DEAD_MS);
@@ -449,6 +455,7 @@ function renderHome() {
   let h = `
     <h1>Анатомия головы и шеи</h1>
     <div class="sub">Тренажёр к итоговому тесту · ${TOTAL} заданий · КрасГМУ, 2023</div>
+    <div class="love">Ты самый милый медвежонок в мире &lt;3</div>
     <div class="card">
       <div class="stat">
         <div><b>${ok}</b><span>освоено</span></div>
